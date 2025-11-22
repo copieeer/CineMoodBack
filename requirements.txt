@@ -1,5 +1,11 @@
 fastapi
-uvicorn
+uvicorn[standard]
 motor
-pydantic
+jinja2
+aiosmtplib
 python-dotenv
+python-multipart
+bcrypt
+slowapi
+pydantic>=2.0,<3.0
+email-validator
