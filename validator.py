@@ -1,4 +1,5 @@
 import re
+from typing import Optional
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from fastapi import Form
 
@@ -8,8 +9,10 @@ class RegisterForm(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=6, max_length=100)
     password2: str = Field(..., min_length=6, max_length=100)
-    cardholder : str = Field(..., min_length=3, max_length=100)
-
+    card_number: Optional[str] = Field(None, min_length=13, max_length=19)
+    cvv: Optional[str] = Field(None, min_length=3, max_length=4)
+    expiry_date: Optional[str] = Field(None, regex=r"^(0[1-9]|1[0-2])\/?([0-9]{2})$")  # MM/YY
+    cardholder: Optional[str] = Field(None, min_length=3, max_length=100)
 
     @field_validator("*", mode="before")
     def strip_strings(cls, v):
@@ -46,10 +49,18 @@ class RegisterForm(BaseModel):
         email: EmailStr = Form(...),
         password: str = Form(...),
         password2: str = Form(...),
+        card_number: Optional[str] = Form(None),
+        cvv: Optional[str] = Form(None),
+        expiry_date: Optional[str] = Form(None),
+        cardholder: Optional[str] = Form(None),
     ):
         return cls(
             username=username,
             email=email,
             password=password,
             password2=password2,
+            card_number=card_number,
+            cvv=cvv,
+            expiry_date=expiry_date,
+            cardholder=cardholder
         )

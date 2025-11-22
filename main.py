@@ -1,170 +1,133 @@
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, EmailStr
 from motor.motor_asyncio import AsyncIOMotorClient
 from datetime import datetime, timedelta
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
 import random
-import bcrypt
-from utils.email_service import send_verification_email
-import logging
 
+from typing import Optional
+
+# ----------------------
+# Модель запроса
+# ----------------------
+class RegisterForm(BaseModel):
+    username: str
+    email: EmailStr
+    password: str
+    password2: str
+    card_number: Optional[str] = None
+    cvv: Optional[str] = None
+    expiry_date: Optional[str] = None
+    cardholder: Optional[str] = None
+
+class VerifyForm(BaseModel):
+    email: EmailStr
+    code: str
+
+class ResendForm(BaseModel):
+    email: EmailStr
+
+# ----------------------
+# Инициализация FastAPI и Mongo
+# ----------------------
 app = FastAPI()
-
-CODE_TTL = 10
-MAX_ATTEMPTS = 5
-
-app.mount("/static", StaticFiles(directory="static"), name="static")
-templates = Jinja2Templates(directory="templates")
-
 client = AsyncIOMotorClient("mongodb://mongo:27017")
 db = client.cinemood_db
 
-limiter = Limiter(key_func=get_remote_address)
-app.state.limiter = limiter
+CODE_TTL = 10  # минут
+MAX_ATTEMPTS = 5
 
-
-@app.exception_handler(RateLimitExceeded)
-async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    form_data = await request.form() if request.method == "POST" else {}
-    email = form_data.get("email") or request.query_params.get("email", "")
-
-    return templates.TemplateResponse(
-        "verify.html",
-        {
-            "request": request,
-            "email": email,
-            "error_message": "Слишком много попыток. Подождите немного и попробуйте снова."
-        },
-        status_code=429
-    )
-
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-)
-
-logger = logging.getLogger(__name__)
-
-
-@app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
-    return templates.TemplateResponse("reg2.html", {"request": request})
-
-
+# ----------------------
+# /register
+# ----------------------
 @app.post("/register")
-async def register(
-    request: Request,
-    username: str = Form(...),
-    email: str = Form(...),
-    password: str = Form(""),
-    cardholder: str = Form(...)
-):
-    try:
-        existing_user = await db.users.find_one({"email": email})
-        code = str(random.randint(100000, 999999))
+async def register(data: RegisterForm):
+    if data.password != data.password2:
+        raise HTTPException(status_code=400, detail="Пароли не совпадают")
 
-        if existing_user:
-            if existing_user.get("verified"):
-                return templates.TemplateResponse(
-                    "reg2.html",
-                    {"request": request, "info_message": "Этот email уже подтвержден."}
-                )
-            else:
-                await db.users.update_one(
-                    {"email": email},
-                    {"$set": {
-                        "username": username,
-                        "password": password,
-                        "cardholder": cardholder,
-                        "code": code,
-                        "code_created_at": datetime.utcnow(),
-                        "attempts": 0
-                    }}
-                )
+    existing_user = await db.users.find_one({"email": data.email})
+    code = str(random.randint(100000, 999999))
+
+    if existing_user:
+        if existing_user.get("verified"):
+            return {"info_message": "Этот email уже подтвержден."}
         else:
-            await db.users.insert_one({
-                "username": username,
-                "email": email,
-                "password": password,
-                "cardholder": cardholder,
-                "code": code,
-                "code_created_at": datetime.utcnow(),
-                "verified": False,
-                "attempts": 0
-            })
+            await db.users.update_one(
+                {"email": data.email},
+                {"$set": {
+                    "username": data.username,
+                    "password": data.password,
+                    "card_number": data.card_number,
+                    "cvv": data.cvv,
+                    "expiry_date": data.expiry_date,
+                    "cardholder": data.cardholder,
+                    "code": code,
+                    "code_created_at": datetime.utcnow(),
+                    "attempts": 0
+                }}
+            )
+    else:
+        await db.users.insert_one({
+            "username": data.username,
+            "email": data.email,
+            "password": data.password,
+            "card_number": data.card_number,
+            "cvv": data.cvv,
+            "expiry_date": data.expiry_date,
+            "cardholder": data.cardholder,
+            "code": code,
+            "code_created_at": datetime.utcnow(),
+            "verified": False,
+            "attempts": 0
+        })
 
-        await send_verification_email(email, code)
-        return templates.TemplateResponse("verify.html", {"request": request, "email": email})
-
-    except Exception as e:
-        return templates.TemplateResponse(
-            "reg2.html",
-            {"request": request, "error_message": f"Ошибка регистрации: {e}"}
-        )
+    # Здесь можно вызвать send_verification_email(data.email, code)
+    return {"message": "Код подтверждения отправлен на email", "email": data.email}
 
 
+# ----------------------
+# /verify
+# ----------------------
 @app.post("/verify")
-@limiter.limit("5/minute")
-async def verify(request: Request, email: str = Form(...), code: str = Form(...)):
-    user = await db.users.find_one({"email": email})
+async def verify(data: VerifyForm):
+    user = await db.users.find_one({"email": data.email})
     if not user:
-        return templates.TemplateResponse(
-            "verify.html",
-            {"request": request, "email": email, "error_message": "Пользователь с таким email не найден"}
-        )
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
 
     created_at = user.get("code_created_at")
     if created_at and datetime.utcnow() - created_at > timedelta(minutes=CODE_TTL):
-        return templates.TemplateResponse(
-            "verify.html",
-            {"request": request, "email": email, "error_message": "Код подтверждения истёк! Запросите новый."}
-        )
+        raise HTTPException(status_code=400, detail="Код подтверждения истёк")
 
-    db_code = str(user.get("code")).strip()
-    if db_code == str(code).strip():
-        if user.get("verified"):
-            return templates.TemplateResponse(
-                "verify.html",
-                {"request": request, "email": email, "info_message": "Этот email уже был подтвержден."}
-            )
-
-        await db.users.update_one({"email": email}, {"$set": {"verified": True}})
-        return templates.TemplateResponse(
-            "verify.html",
-            {"request": request, "email": email, "success_message": "Email подтвержден!"}
-        )
-    else:
-        return templates.TemplateResponse(
-            "verify.html",
-            {"request": request, "email": email, "error_message": "Неверный код! Попробуйте снова."}
-        )
-
-
-@app.post("/resend_code")
-@limiter.limit("3/minute")
-async def resend_code(request: Request, email: str = Form(...)):
-    user = await db.users.find_one({"email": email})
-    if not user:
-        return HTMLResponse("<h2>Email не найден. Зарегистрируйтесь снова.</h2>", status_code=404)
+    if str(user.get("code")) != str(data.code):
+        raise HTTPException(status_code=400, detail="Неверный код")
 
     if user.get("verified"):
-        return HTMLResponse("<h2>Этот email уже подтвержден!</h2>", status_code=400)
+        return {"info_message": "Email уже подтверждён"}
+
+    await db.users.update_one({"email": data.email}, {"$set": {"verified": True}})
+    return {"success_message": "Email подтвержден!"}
+
+
+# ----------------------
+# /resend_code
+# ----------------------
+@app.post("/resend_code")
+async def resend_code(data: ResendForm):
+    user = await db.users.find_one({"email": data.email})
+    if not user:
+        raise HTTPException(status_code=404, detail="Email не найден")
+
+    if user.get("verified"):
+        raise HTTPException(status_code=400, detail="Email уже подтвержден")
 
     created_at = user.get("code_created_at")
     if created_at and datetime.utcnow() - created_at < timedelta(seconds=60):
-        return HTMLResponse("<h2>Новый код можно запросить через 1 минуту.</h2>", status_code=429)
+        raise HTTPException(status_code=429, detail="Новый код можно запросить через 1 минуту")
 
     code = str(random.randint(100000, 999999))
     await db.users.update_one(
-        {"email": email},
+        {"email": data.email},
         {"$set": {"code": code, "code_created_at": datetime.utcnow(), "attempts": 0}}
     )
 
-    await send_verification_email(email, code)
-    return templates.TemplateResponse("verify.html", {"request": request, "email": email})
+    # send_verification_email(data.email, code)
+    return {"message": "Новый код отправлен на email", "email": data.email}
